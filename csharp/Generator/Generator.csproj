@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- Otherwise MSBuild treats the .cs suffix before .in as the Czech culture. -->
+    <EmbeddedResource Include="NativeS2BinLib.cs.in" LogicalName="Wrapper" WithCulture="false" />
+  </ItemGroup>
+</Project>

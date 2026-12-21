@@ -193,11 +193,123 @@ pub fn get_module_base_from_pointer(ptr: u64) -> u64 {
     module_from_pointer(ptr).map(|(_, base)| base).unwrap_or(0)
 }
 
-#[allow(dead_code)]
-pub fn set_mem_access(ptr: u64, size: usize) -> Result<()> {
-    unsafe {
-        let addr = ptr as *const u8;
-        region::protect(addr, size, region::Protection::READ_WRITE_EXECUTE)
-            .map_err(|e| anyhow::anyhow!("Failed to change memory protection: {}", e))
+/// Hold the lock until every modified page is restored, including on partial failure.
+/// Two independent instances can own different slots on the same page.
+#[must_use]
+pub(crate) struct PageWriteGuard {
+    changed: Vec<(usize, region::Protection)>,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+impl Drop for PageWriteGuard {
+    fn drop(&mut self) {
+        for &(addr, previous) in self.changed.iter().rev() {
+            // Never panic in Drop or skip remaining pages if an OS call fails.
+            if let Err(error) =
+                unsafe { region::protect(addr as *const u8, region::page::size(), previous) }
+            {
+                use std::io::Write;
+                let _ = writeln!(std::io::stderr(), "Cannot restore page protection: {error}");
+            }
+        }
+    }
+}
+
+/// Temporarily add write access only to readable pages. Never add execute access.
+pub(crate) fn set_mem_access(ptr: u64, size: usize) -> Result<PageWriteGuard> {
+    static WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let ptr = usize::try_from(ptr)?;
+    anyhow::ensure!(ptr != 0 && size != 0, "Empty memory range");
+    let end = ptr
+        .checked_add(size)
+        .ok_or_else(|| anyhow::anyhow!("Memory range overflow"))?;
+    let start = region::page::floor(ptr as *const u8) as usize;
+    let page = region::page::size();
+    let mut guard = PageWriteGuard {
+        changed: Vec::new(),
+        _lock: WRITES.lock().unwrap_or_else(|e| e.into_inner()),
+    };
+    for address in (start..end).step_by(page) {
+        let addr = address as *const u8;
+        let mapping = region::query(addr)?;
+        anyhow::ensure!(
+            mapping.is_committed() && !mapping.is_guarded() && mapping.is_readable(),
+            "Inaccessible slot page"
+        );
+        if !mapping.is_writable() {
+            let previous = mapping.protection();
+            guard.changed.try_reserve(1)?;
+            unsafe { region::protect(addr, page, previous | region::Protection::WRITE)? };
+            guard.changed.push((address, previous));
+        }
+    }
+    Ok(guard)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use region::Protection;
+
+    fn access_after(initial: Protection) -> Protection {
+        let memory = region::alloc(1, initial).unwrap();
+        let ptr = memory.as_ptr::<u8>() as u64;
+        let guard = set_mem_access(ptr + 8, 8).unwrap();
+        let during = region::query(memory.as_ptr::<u8>()).unwrap().protection();
+        drop(guard);
+        assert_eq!(
+            region::query(memory.as_ptr::<u8>()).unwrap().protection(),
+            initial
+        );
+        during
+    }
+
+    #[test]
+    fn rejects_overflow_before_touching_pages() {
+        assert!(set_mem_access(u64::MAX - 3, 8).is_err());
+    }
+
+    #[test]
+    fn rolls_back_on_second_page_error() -> Result<()> {
+        let page = region::page::size();
+        let memory = region::alloc(2 * page, Protection::READ)?;
+        let base = memory.as_ptr::<u8>();
+        unsafe { region::protect(base.add(page), page, Protection::NONE)? };
+        let result = set_mem_access(base as u64 + page as u64 - 4, 8);
+        assert!(result.is_err());
+        assert_eq!(region::query(base)?.protection(), Protection::READ);
+        Ok(())
+    }
+
+    #[test]
+    fn adds_write_without_execute() {
+        assert_eq!(access_after(Protection::READ), Protection::READ_WRITE);
+    }
+
+    #[test]
+    fn keeps_execute_on_a_page_that_had_it() {
+        assert_eq!(
+            access_after(Protection::READ_EXECUTE),
+            Protection::READ_WRITE_EXECUTE
+        );
+    }
+
+    #[test]
+    fn covers_every_page_of_a_range_across_a_boundary() {
+        let page = region::page::size();
+        let memory = region::alloc(2 * page, Protection::READ).unwrap();
+        let base = memory.as_ptr::<u8>();
+        let guard = set_mem_access(base as u64 + page as u64 - 4, 8).unwrap();
+        for offset in [0, page] {
+            let protection = region::query(unsafe { base.add(offset) })
+                .unwrap()
+                .protection();
+            assert_eq!(protection, Protection::READ_WRITE);
+        }
+        drop(guard);
+        for offset in [0, page] {
+            let mapping = region::query(unsafe { base.add(offset) }).unwrap();
+            assert_eq!(mapping.protection(), Protection::READ);
+        }
     }
 }

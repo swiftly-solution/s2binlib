@@ -27,6 +27,7 @@ use std::{
     fs::{self, File},
     io::{BufWriter, Write},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use crate::{
@@ -56,8 +57,8 @@ pub struct S2BinLib<'a> {
     pub(crate) manual_base_addresses: HashMap<String, u64>,
     /// Cached cross-references: binary_name -> (target_rva -> Vec<xref_rva>)
     pub(crate) xrefs_cache: HashMap<String, HashMap<u64, Vec<u64>>>,
-    /// Trampolines: (mem_address -> JitTrampoline)
-    pub(crate) trampolines: HashMap<u64, JitTrampoline>,
+    /// Slot address -> (original slot value, owned code mapping).
+    trampolines: HashMap<u64, (u64, JitTrampoline)>,
     pub(crate) custom_binary_paths_windows: HashMap<String, String>,
     pub(crate) custom_binary_paths_linux: HashMap<String, String>,
     pub(crate) vtables: HashMap<String, Vec<VTableInfo>>,
@@ -97,6 +98,36 @@ fn write_strings_to_json<P: AsRef<Path>>(
     output.flush()?;
 
     Ok(())
+}
+
+impl Drop for S2BinLib<'_> {
+    fn drop(&mut self) {
+        for (slot, (original, code)) in self.trampolines.drain() {
+            // Restore only our own installation. A later owner may have replaced
+            // the slot and retained this address as its next link in a chain.
+            let detached = match set_mem_access(slot, size_of::<u64>()) {
+                Ok(_guard) => {
+                    // The host must keep each slot alive until teardown completes.
+                    let cell = unsafe { AtomicU64::from_ptr(slot as *mut u64) };
+                    match cell.compare_exchange(
+                        code.address(),
+                        original,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    ) {
+                        Ok(_) => true,
+                        Err(current) => current == original,
+                    }
+                }
+                Err(_) => false,
+            };
+            if !detached {
+                // An unreachable or chained slot cannot be proven detached. Keep
+                // its mapping alive rather than leaving a dangling code pointer.
+                std::mem::forget(code);
+            }
+        }
+    }
 }
 
 impl<'a> S2BinLib<'a> {
@@ -1162,24 +1193,29 @@ impl<'a> S2BinLib<'a> {
         self.binaries.clear();
     }
 
+    /// The host must keep the slot and target alive, serialize slot ownership,
+    /// and quiesce users of the trampoline before destruction or reinitialization.
     pub fn install_trampoline(&mut self, mem_address: u64) -> Result<u64> {
-        if let Some(trampoline) = self.trampolines.get(&mem_address) {
-            return Ok(trampoline.address());
+        let slot = mem_address as *mut u64;
+        anyhow::ensure!(
+            slot.is_aligned() && !slot.is_null(),
+            "Invalid slot address"
+        );
+        // Serialize the read with other installs and teardowns on this page.
+        let guard = set_mem_access(mem_address, size_of::<u64>())?;
+        let cell = unsafe { AtomicU64::from_ptr(slot) };
+        let original = cell.load(Ordering::Acquire);
+        if let Some((_, code)) = self.trampolines.get(&mem_address) {
+            anyhow::ensure!(original == code.address(), "Slot ownership changed");
+            return Ok(original);
         }
-
-        let original_func_ptr = unsafe { std::ptr::read(mem_address as *const u64) };
-
-        let trampoline = JitTrampoline::new(original_func_ptr)?;
-
-        set_mem_access(mem_address, 8)?;
-
-        unsafe {
-            std::ptr::write(mem_address as *mut u64, trampoline.address());
-        }
-
-        let address = trampoline.address();
-        self.trampolines.insert(mem_address, trampoline);
-
+        self.trampolines.reserve(1);
+        let code = JitTrampoline::new(original)?;
+        let address = code.address();
+        cell.compare_exchange(original, address, Ordering::SeqCst, Ordering::SeqCst)
+            .map_err(|_| anyhow::anyhow!("Slot changed during installation"))?;
+        drop(guard);
+        self.trampolines.insert(mem_address, (original, code));
         Ok(address)
     }
 
@@ -1854,6 +1890,37 @@ impl<'a> S2BinLib<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slot_restored_before_release() -> Result<()> {
+        let mut memory = region::alloc(8, region::Protection::READ_WRITE)?;
+        let slot = memory.as_mut_ptr::<u64>();
+        unsafe {
+            slot.write(123);
+            region::protect(slot, 8, region::Protection::READ)?;
+        }
+        let mut lib = S2BinLib::new(".", "csgo", "linux");
+        let address = lib.install_trampoline(slot as u64)?;
+        assert_eq!(unsafe { slot.read() }, address);
+        assert_eq!(lib.install_trampoline(slot as u64)?, address);
+        let during = region::query(slot)?.protection();
+        drop(lib);
+        assert_eq!(unsafe { slot.read() }, 123);
+        assert_eq!(during, region::Protection::READ);
+        assert_eq!(region::query(slot)?.protection(), region::Protection::READ);
+        Ok(())
+    }
+
+    #[test]
+    fn leaves_replaced_slot_alone() -> Result<()> {
+        let mut slot = 123u64;
+        let mut lib = S2BinLib::new(".", "csgo", "linux");
+        lib.install_trampoline((&raw mut slot) as u64)?;
+        slot = 456;
+        drop(lib);
+        assert_eq!(slot, 456);
+        Ok(())
+    }
 
     #[test]
     fn strings_json_is_sorted_and_contains_rvas() {

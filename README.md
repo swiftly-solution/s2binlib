@@ -31,6 +31,44 @@ This library mainly read data from original binary file instead of from memory, 
 - `s2binlib`: core Rust library crate exposing safe APIs.
 - `s2binlib_binding`: C ABI wrapper crate that links to `s2binlib` and produces the `s2binlib` DLL/LIB artifacts.
 
+## C# wrapper (S2BINLIB004)
+
+Download `NativeS2BinLib.cs` from the GitHub release matching your native library,
+or copy it from the archive's `include/` directory. Add the file to your project
+and enable `<AllowUnsafeBlocks>true</AllowUnsafeBlocks>` (tested on .NET 10).
+No SwiftlyS2 assemblies or NuGet packages are required.
+
+```csharp
+using S2BinLib;
+
+static int GetServerPath(nint ptr, out string path)
+{
+    var api = new NativeS2BinLib();
+    api.Init(ptr); // live, already initialized S2BinLib004* supplied by the host
+    return api.GetBinaryPath("server", out path);
+}
+```
+
+`Init` takes an **instance pointer**, not a module handle, factory, or vtable.
+It only binds the wrapper. If you created your own instance with
+`S2BinLib_CreateInterface("S2BINLIB004")`, call `Initialize` or `InitializeWithOs`
+first and `Destroy` when finished. Never destroy a host-owned instance.
+Rebinding does not destroy the previous instance. Keep the module and instance
+alive and serialize access across all users of the same pointer. Scan callbacks
+return `true` to stop further managed notifications; the native scan may continue.
+
+To regenerate and run the tests from the repository root (.NET 10 SDK):
+
+```sh
+dotnet run --project csharp/Generator -c Release
+dotnet run --project csharp/Tests -c Release -- target/release/libs2binlib.so
+```
+
+The generator reads the Rust `#[repr(C)]` vtable in
+`s2binlib_binding/src/compat/s2binlib004.rs` and writes `target/csharp/NativeS2BinLib.cs`.
+The release workflow tests the result against the Linux build before packaging.
+Omit `-- target/release/libs2binlib.so` for managed fixture tests only.
+
 ## Compiling
 
 Prerequisites:

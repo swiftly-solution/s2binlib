@@ -126,6 +126,16 @@ jobs:
         with:
           path: artifacts
 
+      - name: Set up .NET SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Generate and test C# wrapper
+        run: |
+          dotnet run --project csharp/Generator -c Release
+          dotnet run --project csharp/Tests -c Release -- artifacts/s2binlib-linux-x86_64/libs2binlib.so
+
       - name: Create release directory
         run: |
           mkdir -p release/linux
@@ -138,6 +148,7 @@ jobs:
           cp artifacts/s2binlib-windows-x86_64/s2binlib.pdb release/windows/
           cp headers/s2binlib001.h release/include/
           cp headers/s2binlib_static.h release/include/
+          cp target/csharp/NativeS2BinLib.cs release/include/
 
       - name: Create release archives
         run: |
@@ -155,14 +166,16 @@ jobs:
 
       - name: Create GitHub Release
         if: github.ref == 'refs/heads/master' && github.event_name == 'push'
-        uses: softprops/action-gh-release@v1
+        uses: softprops/action-gh-release@v3
         with:
+          fail_on_unmatched_files: true
           tag_name: v${{ steps.gitversion.outputs.semVer }}
           name: Release v${{ steps.gitversion.outputs.semVer }}
           body: |
             ## s2binlib v${{ steps.gitversion.outputs.semVer }}
             
             ### 📦 Downloads
+            - `NativeS2BinLib.cs` - standalone C# wrapper for S2BINLIB004 (also in `include/` in each archive)
             - `s2binlib-${{ steps.gitversion.outputs.semVer }}-linux-x86_64.tar.gz` - Linux static library
             - `s2binlib-${{ steps.gitversion.outputs.semVer }}-windows-x86_64.tar.gz` - Windows static library
             - `s2binlib-${{ steps.gitversion.outputs.semVer }}-all-platforms.tar.gz` - All platforms bundle
@@ -180,6 +193,7 @@ jobs:
             s2binlib-${{ steps.gitversion.outputs.semVer }}-all-platforms.tar.gz
             headers/s2binlib001.h
             headers/s2binlib_static.h
+            release/include/NativeS2BinLib.cs
           draft: false
           prerelease: false
         env:

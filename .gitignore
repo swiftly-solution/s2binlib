@@ -1,4 +1,6 @@
 target/
+csharp/**/bin/
+csharp/**/obj/
 
 dumper_script/binaries
 

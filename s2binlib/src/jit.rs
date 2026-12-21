@@ -36,9 +36,13 @@ impl JitTrampoline {
     /// allocates for every inline hook.
     pub fn new(target_address: u64) -> Result<Self> {
         let code = Self::generate(target_address)?;
-        let mut memory = region::alloc(code.len(), Protection::READ_WRITE_EXECUTE)?;
+        let mut memory = region::alloc(code.len(), Protection::READ_WRITE)?;
         let ptr = memory.as_mut_ptr::<u8>();
-        unsafe { ptr::copy_nonoverlapping(code.as_ptr(), ptr, code.len()) };
+        // Finish writing before publishing the address. Never leave code writable.
+        unsafe {
+            ptr::copy_nonoverlapping(code.as_ptr(), ptr, code.len());
+            region::protect(ptr, memory.len(), Protection::READ_EXECUTE)?;
+        }
         Ok(Self {
             ptr,
             size: memory.len(),
@@ -86,6 +90,13 @@ mod tests {
     }
     extern "C" fn f12345() -> i32 {
         12345
+    }
+
+    #[test]
+    fn published_code_is_read_execute_only() -> Result<()> {
+        let t = JitTrampoline::new(f42 as *const () as u64)?;
+        assert_eq!(region::query(t.ptr)?.protection(), Protection::READ_EXECUTE);
+        Ok(())
     }
 
     #[test]

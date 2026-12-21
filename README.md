@@ -69,6 +69,16 @@ The generator reads the Rust `#[repr(C)]` vtable in
 The release workflow tests the result against the Linux build before packaging.
 Omit `-- target/release/libs2binlib.so` for managed fixture tests only.
 
+## Native slot lifetime
+
+Keep the slot, its original target and the owning module alive until S2BinLib
+is destroyed or reinitialized. Stop callers and remove dependent hooks first.
+The library restores slots it still owns before releasing the corresponding
+code. It does not overwrite another owner's replacement. If a slot cannot be
+safely detached, the mapping is deliberately retained to avoid a stale pointer.
+JIT code is published read/execute, not permanently writable. The host policy
+must permit executable anonymous memory.
+
 ## Compiling
 
 Prerequisites:

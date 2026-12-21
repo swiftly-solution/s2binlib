@@ -61,6 +61,11 @@ jobs:
           . $HOME/.cargo/env
           cargo build -p s2binlib_binding --release
 
+      - name: Test memory protection and slot lifetime
+        run: |
+          . $HOME/.cargo/env
+          cargo test --locked --release -p s2binlib --lib -- jit::tests memory::tests slot_restored_before_release leaves_replaced_slot_alone
+
       - name: Upload Linux artifact
         uses: actions/upload-artifact@v4
         with:

@@ -95,9 +95,8 @@ unsafe fn find_avx512(
     let f_char = _mm512_set1_epi8(pat[f_idx] as i8);
     let l_char = _mm512_set1_epi8(pat[l_idx] as i8);
     let mut i = 0;
-    let end_simd = bin.len().saturating_sub(pat.len()).saturating_sub(63);
 
-    while i <= end_simd {
+    while i + pat.len() + 63 <= bin.len() {
         let f_chunk = unsafe { _mm512_loadu_si512(bin.as_ptr().add(i + f_idx) as *const _) };
         let l_chunk = unsafe { _mm512_loadu_si512(bin.as_ptr().add(i + l_idx) as *const _) };
 
@@ -128,9 +127,8 @@ unsafe fn find_avx2(
     let f_char = _mm256_set1_epi8(pat[f_idx] as i8);
     let l_char = _mm256_set1_epi8(pat[l_idx] as i8);
     let mut i = 0;
-    let end_simd = bin.len().saturating_sub(pat.len()).saturating_sub(31);
 
-    while i <= end_simd {
+    while i + pat.len() + 31 <= bin.len() {
         let f_chunk = unsafe { _mm256_loadu_si256(bin.as_ptr().add(i + f_idx) as *const _) };
         let l_chunk = unsafe { _mm256_loadu_si256(bin.as_ptr().add(i + l_idx) as *const _) };
 
@@ -164,9 +162,8 @@ unsafe fn find_sse2(
     let f_char = _mm_set1_epi8(pat[f_idx] as i8);
     let l_char = _mm_set1_epi8(pat[l_idx] as i8);
     let mut i = 0;
-    let end_simd = bin.len().saturating_sub(pat.len()).saturating_sub(15);
 
-    while i <= end_simd {
+    while i + pat.len() + 15 <= bin.len() {
         let f_chunk = unsafe { _mm_loadu_si128(bin.as_ptr().add(i + f_idx) as *const _) };
         let l_chunk = unsafe { _mm_loadu_si128(bin.as_ptr().add(i + l_idx) as *const _) };
 

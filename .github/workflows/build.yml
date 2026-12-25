@@ -66,6 +66,11 @@ jobs:
           . $HOME/.cargo/env
           cargo test --locked --release -p s2binlib --lib -- jit::tests memory::tests slot_restored_before_release leaves_replaced_slot_alone
 
+      - name: Test function search
+        run: |
+          . $HOME/.cargo/env
+          cargo test --locked --release -p s2binlib --test search
+
       - name: Upload Linux artifact
         uses: actions/upload-artifact@v4
         with:

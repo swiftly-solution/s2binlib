@@ -19,6 +19,7 @@ This library mainly read data from original binary file instead of from memory, 
 - Follow xref safely
 - Dump vtables
 - Get runtime object rtti info (name, base classes)
+- Find functions by the strings, convars, concommands and vtables they reference or are called with
 - Dump strings
 - Dump entity classes (dumper)
 - Dump vtable diffs (dumper)

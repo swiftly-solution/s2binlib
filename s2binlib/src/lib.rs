@@ -23,12 +23,14 @@ mod memory;
 mod module;
 mod pattern;
 mod s2binlib;
+mod search;
 mod view;
 mod vtable;
 
 pub use flags::*;
 pub use pattern::*;
 pub use s2binlib::*;
+pub use search::*;
 pub use vtable::*;
 
 #[cfg(test)]

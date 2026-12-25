@@ -17,7 +17,7 @@
  *  along with this program.  If not, see <https://www.gnu.org/licenses/>.
  ***********************************************************************************/
 
-use s2binlib::S2BinLib;
+use s2binlib::{FuncRef, FuncSearch, RefKind, S2BinLib};
 use std::ffi::{CStr, c_char, c_void};
 
 pub type PatternScanCallback =
@@ -93,6 +93,68 @@ macro_rules! check_null {
             }
         )+
     }};
+}
+
+#[repr(C)]
+pub struct S2FuncRef {
+    /// 0 = string, 1 = convar, 2 = concommand, 3 = vtable
+    pub kind: i32,
+    pub value: *const c_char,
+}
+
+#[repr(C)]
+pub struct S2FuncSearch {
+    pub refs: *const S2FuncRef,
+    pub ref_count: usize,
+    pub arguments: *const S2FuncRef,
+    pub argument_count: usize,
+    pub callers: *const S2FuncSearch,
+    pub caller_count: usize,
+}
+
+/// `None` if a pointer is null while its count is not.
+unsafe fn read_array<'s, T>(data: *const T, count: usize) -> Option<&'s [T]> {
+    match (count, data.is_null()) {
+        (0, _) => Some(&[]),
+        (_, true) => None,
+        _ => Some(unsafe { std::slice::from_raw_parts(data, count) }),
+    }
+}
+
+unsafe fn read_func_refs<'s>(refs: *const S2FuncRef, count: usize) -> Option<Vec<FuncRef<'s>>> {
+    unsafe { read_array(refs, count) }?
+        .iter()
+        .map(|r| {
+            let kind = match r.kind {
+                0 => RefKind::String,
+                1 => RefKind::ConVar,
+                2 => RefKind::ConCommand,
+                3 => RefKind::VTable,
+                _ => return None,
+            };
+            if r.value.is_null() {
+                return None;
+            }
+            let value = unsafe { CStr::from_ptr(r.value) }.to_str().ok()?;
+            (!value.is_empty()).then_some(FuncRef { kind, value })
+        })
+        .collect()
+}
+
+unsafe fn read_func_searches<'s>(
+    searches: *const S2FuncSearch,
+    count: usize,
+) -> Option<Vec<FuncSearch<'s>>> {
+    unsafe { read_array(searches, count) }?
+        .iter()
+        .map(|s| unsafe {
+            Some(FuncSearch {
+                refs: read_func_refs(s.refs, s.ref_count)?,
+                arguments: read_func_refs(s.arguments, s.argument_count)?,
+                callers: read_func_searches(s.callers, s.caller_count)?,
+            })
+        })
+        .collect()
 }
 
 #[repr(C)]
@@ -509,6 +571,13 @@ pub struct S2BinLib004VTable {
         string: *const c_char,
         result: *mut *mut c_void,
     ) -> i32,
+    pub find_func_by_search: unsafe extern "C" fn(
+        this: *mut S2BinLib004,
+        binary_name: *const c_char,
+        searches: *const S2FuncSearch,
+        search_count: usize,
+        result: *mut *mut c_void,
+    ) -> i32,
 }
 
 static VTABLE: S2BinLib004VTable = S2BinLib004VTable {
@@ -579,6 +648,7 @@ static VTABLE: S2BinLib004VTable = S2BinLib004VTable {
     find_call_with_xref_arg: FindCallWithXrefArg,
     find_call_with_string_arg_rva: FindCallWithStringArgRva,
     find_call_with_string_arg: FindCallWithStringArg,
+    find_func_by_search: FindFuncBySearch,
 };
 
 unsafe extern "C" fn Initialize(
@@ -2128,6 +2198,36 @@ unsafe extern "C" fn FindCallWithStringArg(
             0
         }
         Err(_) => return_error!(-4, "Call not found or operation failed"),
+    }
+}
+
+unsafe extern "C" fn FindFuncBySearch(
+    this: *mut S2BinLib004,
+    binary_name: *const c_char,
+    searches: *const S2FuncSearch,
+    search_count: usize,
+    result: *mut *mut c_void,
+) -> i32 {
+    check_null!(this, binary_name, searches, result);
+
+    let binary_name_str = cstr_to_str!(binary_name);
+    let Some(searches) = read_func_searches(searches, search_count) else {
+        return_error!(-2, "Invalid search");
+    };
+    let s2binlib = get_s2binlib_mut!(this);
+
+    ensure_binary_loaded!(s2binlib, binary_name_str);
+
+    match s2binlib.find_funcs_by_search_rva(binary_name_str, &searches).as_deref() {
+        Ok(&[rva]) => match s2binlib.rva_to_mem_address(binary_name_str, rva) {
+            Ok(addr) => {
+                *result = addr as *mut c_void;
+                0
+            }
+            Err(_) => return_error!(-3, "Module is not loaded"),
+        },
+        Ok(&[_, ..]) => return_error!(-5, "Search matches several functions"),
+        _ => return_error!(-4, "Function not found or operation failed"),
     }
 }
 

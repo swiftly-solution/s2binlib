@@ -56,6 +56,7 @@ static string Native(string type) => type switch
     "*mut u64" => "ulong*",
     "usize" => "nuint",
     "*mut usize" => "nuint*",
+    "*const S2FuncSearch" => "S2FuncSearch*",
     "PatternScanCallback" => "delegate* unmanaged[Cdecl]<nuint, nint, nint, void>",
     _ => throw new InvalidDataException($"Unsupported Rust ABI type: {type}")
 };
@@ -149,7 +150,7 @@ static string Wrapper(Method method)
                 parameters.Add($"int {name}");
                 args.Add($"checked((nuint){name})");
                 break;
-            case "*const c_void" or "*mut c_void" or "u64" or "usize":
+            case "*const c_void" or "*mut c_void" or "u64" or "usize" or "*const S2FuncSearch":
                 parameters.Add($"{type} {name}");
                 args.Add(name);
                 break;

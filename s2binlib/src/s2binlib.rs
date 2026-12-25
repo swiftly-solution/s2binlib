@@ -19,7 +19,7 @@
 
 use anyhow::{Result, bail};
 use hashbrown::HashMap;
-use iced_x86::{Code, Decoder, DecoderOptions, Instruction, OpKind, Register};
+use iced_x86::{Code, Decoder, DecoderOptions, FlowControl, Instruction, OpKind, Register};
 use object::{Object, ObjectSection, ObjectSymbol, SectionKind, read::pe::ImageOptionalHeader};
 use std::{
     cell::Cell,
@@ -34,6 +34,7 @@ use crate::{
     VTableInfo, find_pattern_simd, is_executable,
     jit::JitTrampoline,
     memory::{get_module_base_from_pointer, module_from_pointer, set_mem_access},
+    search::{FuncRange, func_start_in_ranges, read_func_ranges},
 };
 
 #[cfg(target_os = "windows")]
@@ -66,6 +67,8 @@ pub struct S2BinLib<'a> {
     /// Cached ASCII strings: binary_name -> (string -> string_rva)
     pub(crate) strings_cache: HashMap<String, HashMap<String, u64>>,
     pub(crate) calls_targets_cache: HashMap<String, Vec<u64>>,
+    /// Function ranges, cached together with the xrefs
+    pub(crate) func_ranges_cache: HashMap<String, Vec<FuncRange>>,
 }
 
 fn read_int32(data: &[u8], offset: u64) -> u32 {
@@ -263,6 +266,7 @@ impl<'a> S2BinLib<'a> {
             name_to_vtables: HashMap::new(),
             strings_cache: HashMap::new(),
             calls_targets_cache: HashMap::new(),
+            func_ranges_cache: HashMap::new(),
         }
     }
 
@@ -965,6 +969,9 @@ impl<'a> S2BinLib<'a> {
         // Call commands
         let mut calls_targets_rva: Vec<u64> = Vec::new();
 
+        // Code that looks like the start of a function
+        let mut func_candidates: Vec<u64> = Vec::new();
+
         // Determine bitness for decoder
         let bitness = match object {
             object::File::Pe64(_) | object::File::Elf64(_) => 64,
@@ -996,7 +1003,18 @@ impl<'a> S2BinLib<'a> {
 
             // Decode all instructions in the section
             while decoder.can_decode() {
+                let after_padding = instruction.code() == Code::Int3;
+                let after_exit = matches!(
+                    instruction.flow_control(),
+                    FlowControl::Return | FlowControl::UnconditionalBranch | FlowControl::IndirectBranch
+                );
                 decoder.decode_out(&mut instruction);
+                // Without padding only the prologue tells a function from a jump target.
+                let is_prologue = instruction.code() == Code::Push_r64
+                    && instruction.op0_register() == Register::RBP;
+                if (after_padding && instruction.code() != Code::Int3) || (after_exit && is_prologue) {
+                    func_candidates.push(instruction.ip());
+                }
 
                 // Skip invalid instructions
                 if instruction.is_invalid() {
@@ -1087,12 +1105,17 @@ impl<'a> S2BinLib<'a> {
             }
         }
 
+        func_candidates.extend(&calls_targets_rva);
+        let func_ranges = read_func_ranges(binary_data, func_candidates)?;
+
         // Store the collected xrefs in the cache
         self.xrefs_cache.insert(binary_name.to_string(), xrefs_map);
 
         calls_targets_rva.sort();
         self.calls_targets_cache
             .insert(binary_name.to_string(), calls_targets_rva);
+        self.func_ranges_cache
+            .insert(binary_name.to_string(), func_ranges);
 
         Ok(())
     }
@@ -1739,6 +1762,12 @@ impl<'a> S2BinLib<'a> {
     }
 
     pub fn find_func_start_rva(&self, binary_name: &str, include_rva: u64) -> Result<u64> {
+        if let Some(ranges) = self.func_ranges_cache.get(binary_name)
+            && let Some(start) = func_start_in_ranges(ranges, include_rva)
+        {
+            return Ok(start);
+        }
+
         let xref_start = self.find_xref_func_start_rva(binary_name, include_rva)?;
         let vfunc_start = self
             .find_vfunc_start_rva(binary_name, include_rva)

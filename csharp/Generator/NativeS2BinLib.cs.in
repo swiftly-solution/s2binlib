@@ -11,6 +11,27 @@ using System.Threading;
 
 namespace S2BinLib;
 
+/// <summary>Matches S2FuncRef in s2binlib004.h.</summary>
+[StructLayout(LayoutKind.Sequential)]
+public unsafe struct S2FuncRef
+{
+    /// <summary>0 = string, 1 = convar, 2 = concommand, 3 = vtable</summary>
+    public int Kind;
+    public byte* Value;
+}
+
+/// <summary>Matches S2FuncSearch in s2binlib004.h.</summary>
+[StructLayout(LayoutKind.Sequential)]
+public unsafe struct S2FuncSearch
+{
+    public S2FuncRef* Refs;
+    public nuint RefCount;
+    public S2FuncRef* Arguments;
+    public nuint ArgumentCount;
+    public S2FuncSearch* Callers;
+    public nuint CallerCount;
+}
+
 /// <summary>Non-owning S2BINLIB004 wrapper. Keep the native instance and module alive during use.</summary>
 public sealed unsafe class NativeS2BinLib
 {

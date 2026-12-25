@@ -1557,7 +1557,11 @@ impl<'a> S2BinLib<'a> {
             let section_rva = section.address();
             let section_size = section.size();
             if include_rva >= section_rva && include_rva < section_rva + section_size {
-                let (file_start, _file_size) = section.file_range()?;
+                let (file_start, file_size) = section.file_range()?;
+                // The section can be larger in memory than in the file.
+                if include_rva - section_rva >= file_size {
+                    return None;
+                }
                 bounds = Some((section_rva, file_start));
                 break;
             }

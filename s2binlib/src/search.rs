@@ -17,8 +17,8 @@
  *  along with this program.  If not, see <https://www.gnu.org/licenses/>.
  ***********************************************************************************/
 
-//! Finds functions by what they reference (strings, convars, concommands, vtables)
-//! or by the arguments they are called with, instead of by their bytes.
+//! Finds functions by what they reference (strings, convars, concommands, vtables),
+//! by the arguments they are called with or by who calls them, instead of by their bytes.
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -29,7 +29,9 @@ use iced_x86::{
 };
 use object::{Object, ObjectSection};
 
-use crate::{S2BinLib, find_pattern_simd, is_executable};
+use crate::{
+    BaseClassInfo, BaseClassModel, S2BinLib, VTableModel, find_pattern_simd, is_executable,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RefKind {
@@ -41,6 +43,8 @@ pub enum RefKind {
     ConCommand,
     /// Vtable by class name, `Outer::Inner` for nested classes.
     VTable,
+    /// Virtual function in a vtable of the class. `Class@Base` limits it to the vtable of that base.
+    VFunc,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -58,6 +62,18 @@ pub struct FuncSearch<'s> {
     pub arguments: Vec<FuncRef<'s>>,
     /// Limits `arguments` to calls made by these functions. The first alternative that matches is used.
     pub callers: Vec<FuncSearch<'s>>,
+    /// The function has to be called by these ones: from each, the first call or tail call to a
+    /// function satisfying `refs` and `arguments` is taken. The first alternative that matches is used.
+    pub call_bases: Vec<FuncSearch<'s>>,
+    /// Only calls that follow the first use of these in a `call_bases` function count.
+    pub after: Vec<FuncRef<'s>>,
+}
+
+impl FuncSearch<'_> {
+    fn uses_vfunc(&self) -> bool {
+        (self.refs.iter().chain(&self.arguments).chain(&self.after)).any(|r| r.kind == RefKind::VFunc)
+            || self.callers.iter().chain(&self.call_bases).any(Self::uses_vfunc)
+    }
 }
 
 /// Address range of (a part of) the function that begins at `start`.
@@ -73,6 +89,8 @@ struct Section {
     end: u64,
     file_offset: u64,
     executable: bool,
+    /// Holds the stubs of imported functions.
+    imports: bool,
 }
 
 struct Image<'d> {
@@ -92,6 +110,7 @@ impl<'d> Image<'d> {
                     end: section.address() + size,
                     file_offset,
                     executable: is_executable(section.flags()),
+                    imports: section.name().is_ok_and(|n| n.starts_with(".plt")),
                 })
             })
             .collect();
@@ -104,6 +123,10 @@ impl<'d> Image<'d> {
 
     fn is_code(&self, rva: u64) -> bool {
         self.section(rva).is_some_and(|s| s.executable)
+    }
+
+    fn is_import(&self, rva: u64) -> bool {
+        self.section(rva).is_some_and(|s| s.imports)
     }
 
     /// Bytes from `rva` to the end of its section.
@@ -438,7 +461,33 @@ impl Searcher<'_> {
                     Some((outer, inner)) => self.library.find_vtable_nested_2_rva(self.binary, outer, inner),
                     None => self.library.find_vtable_rva(self.binary, reference.value),
                 };
+                // Itanium code may load the start of the vtable and add the two header slots itself.
+                if self.library.os != "windows" {
+                    result.extend(vtable.as_ref().ok().map(|v| v - 16));
+                }
                 result.extend(vtable);
+            }
+            RefKind::VFunc => {
+                let (class, base) = match reference.value.split_once('@') {
+                    Some((class, base)) => (class, Some(base)),
+                    None => (reference.value, None),
+                };
+                for vtable in self.library.get_vtables(self.binary).into_iter().flatten() {
+                    let offset = match vtable.model {
+                        VTableModel::Msvc { offset, .. } => offset as i64,
+                        VTableModel::Itanium { offset_to_top } => -offset_to_top,
+                    };
+                    let is_base = |b: &BaseClassInfo| {
+                        let base_offset = match b.details {
+                            BaseClassModel::Msvc { displacement, .. } => displacement.mdisp as i64,
+                            BaseClassModel::Itanium { offset, .. } => offset,
+                        };
+                        Some(b.type_name.as_str()) == base && base_offset == offset
+                    };
+                    if vtable.type_name == class && (base.is_none() || vtable.bases.iter().any(is_base)) {
+                        result.extend(&vtable.methods);
+                    }
+                }
             }
             RefKind::ConVar => self.walk_registration(reference.value, |_, call, has_name| {
                 // register(object, name, ...). Lookups by name have no global object there.
@@ -461,7 +510,7 @@ impl Searcher<'_> {
 
     fn functions_with_ref(&self, reference: &FuncRef) -> BTreeSet<u64> {
         let targets = self.targets(reference);
-        if reference.kind == RefKind::ConCommand {
+        if matches!(reference.kind, RefKind::ConCommand | RefKind::VFunc) {
             return targets.into_iter().collect();
         }
 
@@ -506,24 +555,68 @@ impl Searcher<'_> {
         result
     }
 
-    fn find(&self, search: &FuncSearch) -> Result<BTreeSet<u64>> {
-        if search.refs.is_empty() && search.arguments.is_empty() {
-            bail!("Search has no conditions.");
-        }
-
-        let mut callers = None;
-        for caller in &search.callers {
-            let found = self.find(caller)?;
+    /// What the first of the searches that matches anything found.
+    fn find_first(&self, searches: &[FuncSearch]) -> Result<Option<BTreeSet<u64>>> {
+        let mut result = None;
+        for search in searches {
+            let found = self.find(search)?;
             let matched = !found.is_empty();
-            callers = Some(found);
+            result = Some(found);
             if matched {
                 break;
             }
         }
+        Ok(result)
+    }
 
+    fn called_functions(
+        &self,
+        bases: &BTreeSet<u64>,
+        after: &[FuncRef],
+        wanted: Option<&BTreeSet<u64>>,
+    ) -> BTreeSet<u64> {
+        let has_after = !after.is_empty();
+        let after: Vec<u64> = after.iter().flat_map(|r| self.targets(r)).collect();
+        let mut result = BTreeSet::new();
+        for &base in bases {
+            let end = self.library.func_end_rva(self.binary, base);
+            let start = if !has_after {
+                Some(base)
+            } else {
+                (after.iter().flat_map(|t| self.xrefs(*t)))
+                    .filter(|x| self.func_start(**x) == Some(base))
+                    .min()
+                    .copied()
+            };
+            let Some(start) = start else { continue };
+
+            self.walk(start, end, |call| {
+                let callee = call.target.filter(|t| {
+                    self.image.is_code(*t)
+                        && !self.image.is_import(*t)
+                        && wanted.is_none_or(|w| w.contains(t))
+                });
+                result.extend(callee);
+                callee.is_none()
+            });
+        }
+        result
+    }
+
+    fn find(&self, search: &FuncSearch) -> Result<BTreeSet<u64>> {
+        if search.refs.is_empty() && search.arguments.is_empty() && search.call_bases.is_empty() {
+            bail!("Search has no conditions.");
+        }
+
+        let callers = self.find_first(&search.callers)?;
         let sets = (search.refs.iter().map(|r| self.functions_with_ref(r)))
             .chain(search.arguments.iter().map(|a| self.functions_with_argument(a, callers.as_ref())));
-        Ok(sets.reduce(|a, b| &a & &b).unwrap_or_default())
+        let found = sets.reduce(|a, b| &a & &b);
+
+        Ok(match self.find_first(&search.call_bases)? {
+            Some(bases) => self.called_functions(&bases, &search.after, found.as_ref()),
+            None => found.unwrap_or_default(),
+        })
     }
 }
 
@@ -545,6 +638,9 @@ impl<'a> S2BinLib<'a> {
     ) -> Result<Vec<u64>> {
         if !self.xrefs_cache.contains_key(binary_name) {
             self.dump_xrefs(binary_name)?;
+        }
+        if !self.vtables.contains_key(binary_name) && searches.iter().any(FuncSearch::uses_vfunc) {
+            self.dump_vtables(binary_name)?;
         }
 
         let searcher = Searcher {

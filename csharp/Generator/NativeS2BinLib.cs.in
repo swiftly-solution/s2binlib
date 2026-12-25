@@ -15,7 +15,7 @@ namespace S2BinLib;
 [StructLayout(LayoutKind.Sequential)]
 public unsafe struct S2FuncRef
 {
-    /// <summary>0 = string, 1 = convar, 2 = concommand, 3 = vtable</summary>
+    /// <summary>0 = string, 1 = convar, 2 = concommand, 3 = vtable, 4 = vfunc</summary>
     public int Kind;
     public byte* Value;
 }
@@ -30,6 +30,10 @@ public unsafe struct S2FuncSearch
     public nuint ArgumentCount;
     public S2FuncSearch* Callers;
     public nuint CallerCount;
+    public S2FuncSearch* CallBases;
+    public nuint CallBaseCount;
+    public S2FuncRef* After;
+    public nuint AfterCount;
 }
 
 /// <summary>Non-owning S2BINLIB004 wrapper. Keep the native instance and module alive during use.</summary>

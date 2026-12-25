@@ -549,7 +549,7 @@ impl<'a, V: BinaryView<'a>> ItaniumParser<'a, V> {
             type_name: name,
             vtable_address: vtable_va,
             methods,
-            bases: Self::flatten_bases(&bases),
+            bases: Self::flatten_bases(&bases, 0),
             model: VTableModel::Itanium { offset_to_top },
         })
     }
@@ -628,16 +628,20 @@ impl<'a, V: BinaryView<'a>> ItaniumParser<'a, V> {
     /// what the MSVC parser produces from the class hierarchy descriptor.
     /// The nested subtrees are stripped from the flattened entries to avoid
     /// duplicating the hierarchy at every level.
-    fn flatten_bases(bases: &[BaseClassInfo]) -> Vec<BaseClassInfo> {
+    fn flatten_bases(bases: &[BaseClassInfo], parent_offset: i64) -> Vec<BaseClassInfo> {
         let mut flattened = Vec::new();
         for base in bases {
             let mut flat = base.clone();
-            let nested = match &mut flat.details {
-                BaseClassModel::Itanium { bases, .. } => std::mem::take(bases),
-                _ => Vec::new(),
+            // Itanium offsets are relative to the direct parent, MSVC ones to the complete object.
+            let (offset, nested) = match &mut flat.details {
+                BaseClassModel::Itanium { offset, bases, .. } => {
+                    *offset += parent_offset;
+                    (*offset, std::mem::take(bases))
+                }
+                _ => (parent_offset, Vec::new()),
             };
             flattened.push(flat);
-            flattened.extend(Self::flatten_bases(&nested));
+            flattened.extend(Self::flatten_bases(&nested, offset));
         }
         flattened
     }

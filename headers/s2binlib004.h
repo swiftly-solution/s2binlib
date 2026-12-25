@@ -49,6 +49,7 @@ extern "C"
         S2FuncRef_ConVar = 1,     ///< Convar by name
         S2FuncRef_ConCommand = 2, ///< Handler of a concommand by name
         S2FuncRef_VTable = 3,     ///< Vtable by class name, "Outer::Inner" for nested classes
+        S2FuncRef_VFunc = 4,      ///< Virtual function of a class, "Class@Base" for the vtable of one base
     };
 
     typedef struct S2FuncRef
@@ -69,6 +70,12 @@ extern "C"
         /// Optional, limits `arguments` to calls made by the first of these that matches anything
         const struct S2FuncSearch* callers;
         size_t caller_count;
+        /// Optional, the function is the first one these call that satisfies `refs` and `arguments`
+        const struct S2FuncSearch* call_bases;
+        size_t call_base_count;
+        /// Optional, only calls that follow the first use of these in `call_bases` count
+        const S2FuncRef* after;
+        size_t after_count;
     } S2FuncSearch;
 
     /// Create a new S2BinLib004 instance

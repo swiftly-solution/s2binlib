@@ -97,7 +97,7 @@ macro_rules! check_null {
 
 #[repr(C)]
 pub struct S2FuncRef {
-    /// 0 = string, 1 = convar, 2 = concommand, 3 = vtable
+    /// 0 = string, 1 = convar, 2 = concommand, 3 = vtable, 4 = vfunc
     pub kind: i32,
     pub value: *const c_char,
 }
@@ -110,6 +110,10 @@ pub struct S2FuncSearch {
     pub argument_count: usize,
     pub callers: *const S2FuncSearch,
     pub caller_count: usize,
+    pub call_bases: *const S2FuncSearch,
+    pub call_base_count: usize,
+    pub after: *const S2FuncRef,
+    pub after_count: usize,
 }
 
 /// `None` if a pointer is null while its count is not.
@@ -130,6 +134,7 @@ unsafe fn read_func_refs<'s>(refs: *const S2FuncRef, count: usize) -> Option<Vec
                 1 => RefKind::ConVar,
                 2 => RefKind::ConCommand,
                 3 => RefKind::VTable,
+                4 => RefKind::VFunc,
                 _ => return None,
             };
             if r.value.is_null() {
@@ -152,6 +157,8 @@ unsafe fn read_func_searches<'s>(
                 refs: read_func_refs(s.refs, s.ref_count)?,
                 arguments: read_func_refs(s.arguments, s.argument_count)?,
                 callers: read_func_searches(s.callers, s.caller_count)?,
+                call_bases: read_func_searches(s.call_bases, s.call_base_count)?,
+                after: read_func_refs(s.after, s.after_count)?,
             })
         })
         .collect()
